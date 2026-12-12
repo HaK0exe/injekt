@@ -1,6 +1,8 @@
 use crate::detection::response_diff::{PageSimilarity, classify_page_similarity, jaccard};
 use crate::seeded_rng::make_rng;
-use crate::techniques::boolean::detector::{DIFFERENT_CONFIDENCE_MIN, SIMILAR_CONFIDENCE_MAX};
+use crate::techniques::boolean::detector::{
+    DIFFERENT_CONFIDENCE_MIN, SIMILAR_CONFIDENCE_MAX, apply_status_differential,
+};
 use rand::RngExt as _;
 
 /// Borne basse (incluse) des entiers aléatoires de contrôle.
@@ -166,6 +168,38 @@ pub fn control_verdict_with_match_ratio(
     inverted: bool,
     match_ratio: Option<f64>,
 ) -> ControlVerdict {
+    control_verdict_with_status(
+        baseline_body,
+        ctl_true_body,
+        ctl_false_body,
+        inverted,
+        match_ratio,
+        None,
+        0,
+        0,
+    )
+}
+
+/// [`control_verdict_with_match_ratio`] plus the status-differential
+/// oracle: when the control pair reproduces the discovery status pattern
+/// (one branch keeps the stable baseline status, the other differs,
+/// filter statuses excluded), the differing branch counts as different
+/// even if its body is near-identical to the baseline (DVWA blind
+/// 200 exists / 404 missing). A control pair that does NOT reproduce
+/// the pattern keeps the body-only verdict, so a status oracle still
+/// has to pass the same anti-FP control as a body oracle.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn control_verdict_with_status(
+    baseline_body: &str,
+    ctl_true_body: &str,
+    ctl_false_body: &str,
+    inverted: bool,
+    match_ratio: Option<f64>,
+    baseline_status: Option<u16>,
+    ctl_true_status: u16,
+    ctl_false_status: u16,
+) -> ControlVerdict {
     // Corps vide = aucune mesure ; baseline vide = pas d'ancre de comparaison.
     // Dans les deux cas : neutre, jamais de veto (le call site, lui, filtre
     // déjà les statuts transport `0`).
@@ -175,8 +209,13 @@ pub fn control_verdict_with_match_ratio(
     // Métrique : Jaccard brut, la même que les similarités `j_true`/`j_false`
     // poussées dans les trials par `boolean::scan` (bodies strains/purgés au
     // même référentiel : `strip_dynamic_content` + `pre_process` au call site).
-    let j_true = jaccard(baseline_body, ctl_true_body);
-    let j_false = jaccard(baseline_body, ctl_false_body);
+    let (j_true, j_false) = apply_status_differential(
+        baseline_status,
+        ctl_true_status,
+        ctl_false_status,
+        jaccard(baseline_body, ctl_true_body),
+        jaccard(baseline_body, ctl_false_body),
+    );
     // `same` = contrôle qui doit rester sur la baseline, `other` = contrôle
     // qui doit s'en écarter. En mode inversé, c'est la comparaison fausse
     // (`r1=r2`) qui joue le rôle baseline-like de la découverte.

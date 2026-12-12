@@ -7,7 +7,10 @@ use crate::{
     session::state::{Finding, TechniqueKind},
     target::injection::{FILTER_STREAK_LIMIT, is_app_filter_block, is_ignored, payload_budget},
     techniques::{
-        boolean::{detector::BooleanDetector, payloads::boolean_payloads_for},
+        boolean::{
+            detector::{BooleanDetector, apply_status_differential, stable_baseline_status},
+            payloads::boolean_payloads_for,
+        },
         payload_opts::build_final_payload_with_rng,
         tamper::boolean_safe_transformation_sets,
     },
@@ -55,7 +58,8 @@ impl Technique for BooleanTechnique {
             let mut rng = crate::seeded_rng::make_rng(seed);
             // Quote-correct + DBMS-aware: a confident belief (>= 0.85, same bar as
             // `fill_missing_dbms`) selects engine comment styles, and the inferred
-            // quote context leads so L1 (`take(2)`) probes the right family first.
+            // quote context leads so L1 (`take(3)`: polyglot, OR, AND) probes
+            // the right families first.
             let mut payloads = boolean_payloads_for(dbms_payload_label(dbms_belief));
             order_boolean_by_context(&mut payloads, context);
             // Génération opt-in (`--generative`) : paires historiques d'abord (ordre
@@ -66,7 +70,7 @@ impl Technique for BooleanTechnique {
             let (hist_take, generated): (usize, Vec<crate::generation::GeneratedCandidate>) =
                 match generative_mode {
                     crate::generation::GenerativeMode::Off => {
-                        (payload_budget(level, 2, payloads.len()), Vec::new())
+                        (payload_budget(level, 3, payloads.len()), Vec::new())
                     }
                     crate::generation::GenerativeMode::Conservative
                     | crate::generation::GenerativeMode::Aggressive => {
@@ -88,7 +92,7 @@ impl Technique for BooleanTechnique {
                             if generative_mode == crate::generation::GenerativeMode::Aggressive {
                                 payloads.len()
                             } else {
-                                payload_budget(level, 2, payloads.len())
+                                payload_budget(level, 3, payloads.len())
                             },
                             gen_pool,
                         )
@@ -110,6 +114,10 @@ impl Technique for BooleanTechnique {
             // restent comparés dans le même référentiel.
             let baseline_body = matcher
                 .pre_process(&baseline.strip_dynamic_content(&baseline.representative_body_str()));
+            // Stable baseline status for the status-differential oracle
+            // (DVWA blind: 200 exists / 404 missing, bodies near-identical).
+            // Any disagreement across samples disables it.
+            let baseline_status = stable_baseline_status(&baseline.status_codes);
             // Boolean TRUE/FALSE pairs require coherent transforms: opaque tampers
             // (e.g. base64encode) are excluded via the boolean-safe sets.
             let tamper_sets = boolean_safe_transformation_sets(tampers);
@@ -146,6 +154,11 @@ impl Technique for BooleanTechnique {
                     // 3 trials confirmation
                     let mut trials: Vec<crate::detection::confirmation::Trial> =
                         Vec::with_capacity(3);
+                    // Body-only trials, to know whether the status oracle
+                    // was decisive (finding confirms only with the cap).
+                    let mut raw_trials: Vec<crate::detection::confirmation::Trial> =
+                        Vec::with_capacity(3);
+                    let mut status_oracle_seen = false;
                     let mut last_true = String::new();
                     let mut last_false = String::new();
                     let mut last_t_status: u16 = 0;
@@ -175,6 +188,10 @@ impl Technique for BooleanTechnique {
                                 true_conf: 0.5,
                                 false_conf: 0.5,
                             });
+                            raw_trials.push(crate::detection::confirmation::Trial {
+                                true_conf: 0.5,
+                                false_conf: 0.5,
+                            });
                             last_true = true_body;
                             last_false = false_body;
                             last_t_status = true_status;
@@ -187,6 +204,10 @@ impl Technique for BooleanTechnique {
                             || is_ignored(false_status, ignore_codes)
                         {
                             trials.push(crate::detection::confirmation::Trial {
+                                true_conf: 0.0,
+                                false_conf: 1.0,
+                            });
+                            raw_trials.push(crate::detection::confirmation::Trial {
                                 true_conf: 0.0,
                                 false_conf: 1.0,
                             });
@@ -214,14 +235,51 @@ impl Technique for BooleanTechnique {
                         // d'oracle ; trial neutre (0.5/0.5), comme un transport
                         // manqué : il ne peut jamais passer la règle par-trial, donc
                         // ne contribue ni au gap-clause ni à la majorité.
-                        let (t_conf, f_conf) = if res.noise_vetoed {
+                        // Status differential (200 vs 404 with near-identical
+                        // bodies) is a real oracle body similarity cannot
+                        // see; it also overrides the noise veto, which only
+                        // judges body fluctuation.
+                        let (adj_true, adj_false) = apply_status_differential(
+                            baseline_status,
+                            true_status,
+                            false_status,
+                            res.true_similarity,
+                            res.false_similarity,
+                        );
+                        let status_oracle =
+                            (adj_true, adj_false) != (res.true_similarity, res.false_similarity);
+                        status_oracle_seen |= status_oracle;
+                        // Overriding the noise veto needs the baseline-like
+                        // branch anchored on the baseline body (> 0.9, the
+                        // gap-clause bar): a noisy page whose status flips
+                        // for a benign reason must not confirm on a weak
+                        // body match.
+                        let baseline_like_sim = if Some(true_status) == baseline_status {
+                            res.true_similarity
+                        } else {
+                            res.false_similarity
+                        };
+                        let noise_override = status_oracle && baseline_like_sim > 0.9;
+                        let (t_conf, f_conf) = if res.noise_vetoed && !noise_override {
                             (0.5, 0.5)
                         } else {
-                            (res.true_similarity, res.false_similarity)
+                            (adj_true, adj_false)
                         };
                         trials.push(crate::detection::confirmation::Trial {
                             true_conf: t_conf,
                             false_conf: f_conf,
+                        });
+                        raw_trials.push(crate::detection::confirmation::Trial {
+                            true_conf: if res.noise_vetoed {
+                                0.5
+                            } else {
+                                res.true_similarity
+                            },
+                            false_conf: if res.noise_vetoed {
+                                0.5
+                            } else {
+                                res.false_similarity
+                            },
                         });
                         last_true = true_body;
                         last_false = false_body;
@@ -251,6 +309,14 @@ impl Technique for BooleanTechnique {
                         break 'payload;
                     }
                     let (conf, inverted) = crate::detection::confirmation::confirm_either(&trials);
+                    // Status oracle decisive = body-only trials do not
+                    // confirm. Such a finding must pass the control pair
+                    // (Keep), never ride a Neutral/skip control.
+                    let status_decisive = conf.confirmed
+                        && status_oracle_seen
+                        && !crate::detection::confirmation::confirm_either(&raw_trials)
+                            .0
+                            .confirmed;
                     if conf.confirmed {
                         // Matcher veto gate: `Some(false)` rejects the candidate,
                         // `None` abstains and lets the detector decide.
@@ -289,13 +355,20 @@ impl Technique for BooleanTechnique {
                                     let verdict = if ctl_true_status == 0 || ctl_false_status == 0 {
                                         crate::detection::control_pair::ControlVerdict::Neutral
                                     } else {
-                                        crate::detection::control_pair::control_verdict_with_match_ratio(
-                                                &baseline_body,
-                                                &matcher.pre_process(&baseline.strip_dynamic_content(&ctl_true_raw)),
-                                                &matcher.pre_process(&baseline.strip_dynamic_content(&ctl_false_raw)),
-                                                inverted,
-                                                baseline.match_ratio(),
-                                            )
+                                        crate::detection::control_pair::control_verdict_with_status(
+                                            &baseline_body,
+                                            &matcher.pre_process(
+                                                &baseline.strip_dynamic_content(&ctl_true_raw),
+                                            ),
+                                            &matcher.pre_process(
+                                                &baseline.strip_dynamic_content(&ctl_false_raw),
+                                            ),
+                                            inverted,
+                                            baseline.match_ratio(),
+                                            baseline_status,
+                                            ctl_true_status,
+                                            ctl_false_status,
+                                        )
                                     };
                                     match verdict {
                                         crate::detection::control_pair::ControlVerdict::Veto => {
@@ -310,13 +383,21 @@ impl Technique for BooleanTechnique {
                                     }
                                 }
                             };
+                        if status_decisive && control_label != "ok" {
+                            debug!(
+                                param = param.key(),
+                                control = control_label,
+                                "status-oracle finding dropped: control did not reproduce"
+                            );
+                            continue;
+                        }
                         // Evidence shows the measured majority across trials, not
                         // whichever trial ran last (a trailing neutral/glitch trial
                         // must not rewrite the confirmed differential).
                         let (agg_true, agg_false) =
                             crate::detection::confirmation::aggregate_sims(&trials);
                         let evidence = format!(
-                            "boolean true_sim={:.2} false_sim={:.2} trials={}/3 fp={:.2} tamper={}{}{}{}{}{} control={control_label}",
+                            "boolean true_sim={:.2} false_sim={:.2} trials={}/3 fp={:.2} tamper={}{}{}{}{}{}{} control={control_label}",
                             agg_true,
                             agg_false,
                             conf.trials,
@@ -326,6 +407,11 @@ impl Technique for BooleanTechnique {
                             popts.evidence_suffix(),
                             matcher.evidence_suffix(),
                             if inverted { " inverted" } else { "" },
+                            if status_oracle_seen {
+                                " status_oracle"
+                            } else {
+                                ""
+                            },
                             gen_label
                                 .as_deref()
                                 .map_or(String::new(), |l| format!(" gen={l}")),

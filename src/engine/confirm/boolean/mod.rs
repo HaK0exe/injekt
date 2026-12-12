@@ -35,7 +35,7 @@ mod setup;
 /// re-probed on the error channel instead: one error payload per candidate,
 /// mirroring `test_json_bounded` / `test_nosql_bounded` (1 request each).
 ///
-/// Bounded retry: tries up to `payload_budget(level, 2, len)` candidates
+/// Bounded retry: tries up to `payload_budget(level, 3, len)` candidates
 /// (boolean capped at 3 pairs x 3 trials x 2 requests = 18 requests). JSON
 /// candidates come from `json_scan_payloads` (direct sweep + GraphQL
 /// `variables` envelope) and `NoSQL` from the full catalogue, exactly like the
@@ -211,6 +211,10 @@ pub(crate) async fn confirm_boolean_second_pass(
         // not advance per trial) and require a `confirm_either` majority
         // instead of trusting one lucky trial.
         let mut trials: Vec<crate::detection::confirmation::Trial> = Vec::with_capacity(3);
+        let mut raw_trials: Vec<crate::detection::confirmation::Trial> = Vec::with_capacity(3);
+        let mut status_oracle_seen = false;
+        let baseline_status =
+            crate::techniques::boolean::detector::stable_baseline_status(&baseline.status_codes);
         let mut last_true = String::new();
         let mut last_false = String::new();
         let mut last_true_status: u16 = 0;
@@ -323,11 +327,19 @@ pub(crate) async fn confirm_boolean_second_pass(
                     true_conf: 0.5,
                     false_conf: 0.5,
                 });
+                raw_trials.push(crate::detection::confirmation::Trial {
+                    true_conf: 0.5,
+                    false_conf: 0.5,
+                });
                 continue;
             }
             // Ignored status: negative trial, never a finding.
             if is_ignored(true_status, ignore_codes) || is_ignored(false_status, ignore_codes) {
                 trials.push(crate::detection::confirmation::Trial {
+                    true_conf: 0.0,
+                    false_conf: 1.0,
+                });
+                raw_trials.push(crate::detection::confirmation::Trial {
                     true_conf: 0.0,
                     false_conf: 1.0,
                 });
@@ -374,14 +386,50 @@ pub(crate) async fn confirm_boolean_second_pass(
             // P1.2 : même traduction trial neutre qu'en première passe quand
             // le plancher de bruit a vetoé la paire (`noise_vetoed`, exposé
             // par les trois détecteurs).
-            let (t_conf, f_conf) = if res.noise_vetoed {
-                (0.5, 0.5)
+            // Status-differential parity with the first pass (boolean
+            // technique only): without it a status-oracle finding
+            // (DVWA blind 200/404, bodies ~97% similar) can never
+            // re-confirm here and is dropped as unconfirmed.
+            let (adj_true, adj_false) = if finding.technique == TechniqueKind::Boolean {
+                crate::techniques::boolean::detector::apply_status_differential(
+                    baseline_status,
+                    true_status,
+                    false_status,
+                    res.true_similarity,
+                    res.false_similarity,
+                )
             } else {
                 (res.true_similarity, res.false_similarity)
+            };
+            let status_oracle =
+                (adj_true, adj_false) != (res.true_similarity, res.false_similarity);
+            status_oracle_seen |= status_oracle;
+            let baseline_like_sim = if Some(true_status) == baseline_status {
+                res.true_similarity
+            } else {
+                res.false_similarity
+            };
+            let noise_override = status_oracle && baseline_like_sim > 0.9;
+            let (t_conf, f_conf) = if res.noise_vetoed && !noise_override {
+                (0.5, 0.5)
+            } else {
+                (adj_true, adj_false)
             };
             trials.push(crate::detection::confirmation::Trial {
                 true_conf: t_conf,
                 false_conf: f_conf,
+            });
+            raw_trials.push(crate::detection::confirmation::Trial {
+                true_conf: if res.noise_vetoed {
+                    0.5
+                } else {
+                    res.true_similarity
+                },
+                false_conf: if res.noise_vetoed {
+                    0.5
+                } else {
+                    res.false_similarity
+                },
             });
             last_true = true_body;
             last_false = false_body;
@@ -433,7 +481,17 @@ pub(crate) async fn confirm_boolean_second_pass(
                 &false_payload,
                 seed,
             ) {
-                None => {}
+                None => {
+                    // No control possible: a status-decisive re-confirmation
+                    // cannot be kept on trust.
+                    if status_oracle_seen
+                        && !crate::detection::confirmation::confirm_either(&raw_trials)
+                            .0
+                            .confirmed
+                    {
+                        continue;
+                    }
+                }
                 Some(ctrl) => {
                     let (ctl_true_raw, _ctl_true_ms, ctl_true_status) =
                         fetch_for_payload_with_class(
@@ -473,15 +531,30 @@ pub(crate) async fn confirm_boolean_second_pass(
                     let verdict = if ctl_true_status == 0 || ctl_false_status == 0 {
                         crate::detection::control_pair::ControlVerdict::Neutral
                     } else {
-                        crate::detection::control_pair::control_verdict_with_match_ratio(
+                        crate::detection::control_pair::control_verdict_with_status(
                             &baseline_body,
                             &matcher.pre_process(&baseline.strip_dynamic_content(&ctl_true_raw)),
                             &matcher.pre_process(&baseline.strip_dynamic_content(&ctl_false_raw)),
                             inverted,
                             baseline.match_ratio(),
+                            baseline_status,
+                            ctl_true_status,
+                            ctl_false_status,
                         )
                     };
                     if verdict == crate::detection::control_pair::ControlVerdict::Veto {
+                        continue;
+                    }
+                    // A finding that re-confirms only through the status
+                    // cap must reproduce the pattern on the control
+                    // (Keep); a Neutral control is not enough.
+                    let status_decisive = status_oracle_seen
+                        && !crate::detection::confirmation::confirm_either(&raw_trials)
+                            .0
+                            .confirmed;
+                    if status_decisive
+                        && verdict != crate::detection::control_pair::ControlVerdict::Keep
+                    {
                         continue;
                     }
                 }

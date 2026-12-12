@@ -1,4 +1,6 @@
-use super::control::{CONTROL_VALUE_MAX, CONTROL_VALUE_MIN, find_int_comparison};
+use super::control::{
+    CONTROL_VALUE_MAX, CONTROL_VALUE_MIN, control_verdict_with_status, find_int_comparison,
+};
 use super::*;
 use crate::detection::response_diff::{PageSimilarity, classify_page_similarity, jaccard};
 use crate::techniques::boolean::detector::{DIFFERENT_CONFIDENCE_MIN, SIMILAR_CONFIDENCE_MAX};
@@ -338,4 +340,55 @@ fn calibration_shared_with_boolean_detector() {
     // Source de vérité unique : les seuils viennent de `BooleanDetector`.
     assert!((SIMILAR_CONFIDENCE_MAX - 0.4).abs() < f64::EPSILON);
     assert!((DIFFERENT_CONFIDENCE_MIN - 0.6).abs() < f64::EPSILON);
+}
+
+#[test]
+fn verdict_status_differential() {
+    // DVWA blind shape: bodies identical, status carries the oracle.
+    // Control reproducing 200/404 keeps; body-only verdict vetoes.
+    assert_eq!(
+        control_verdict(BASELINE, BASELINE, BASELINE, false),
+        ControlVerdict::Veto
+    );
+    assert_eq!(
+        control_verdict_with_status(
+            BASELINE,
+            BASELINE,
+            BASELINE,
+            false,
+            None,
+            Some(200),
+            200,
+            404
+        ),
+        ControlVerdict::Keep
+    );
+    // Control NOT reproducing the pattern (both 200) still vetoes.
+    assert_eq!(
+        control_verdict_with_status(
+            BASELINE,
+            BASELINE,
+            BASELINE,
+            false,
+            None,
+            Some(200),
+            200,
+            200
+        ),
+        ControlVerdict::Veto
+    );
+    // Filter status on the differing branch never keeps.
+    assert_eq!(
+        control_verdict_with_status(
+            BASELINE,
+            BASELINE,
+            BASELINE,
+            false,
+            None,
+            Some(200),
+            200,
+            403
+        ),
+        ControlVerdict::Veto
+    );
 }
