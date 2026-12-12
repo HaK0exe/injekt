@@ -347,7 +347,16 @@ pub async fn run(cli: &Cli, args: &ScanArgs, cancel: CancellationToken) -> Resul
         Some(result.config.budget.level),
         &scrubber,
     );
-    console::print_findings(&result.report.findings, &scrubber);
+    // `NoParametersTested`: nothing was tested, so the generic
+    // "No findings." line would read as a clean verdict. The summary
+    // above already carries INCONCLUSIVE + the diagnostic suggestion.
+    let no_parameters_tested = matches!(
+        result.report.diagnostic.as_ref().map(|d| &d.cause),
+        Some(crate::engine::diagnostics::InconclusiveCause::NoParametersTested { .. })
+    );
+    if !no_parameters_tested {
+        console::print_findings(&result.report.findings, &scrubber);
+    }
     console::print_extracted(&result.report.extracted);
 
     // `--explain <param>`: one-line reasoning verdict to stdout (in addition

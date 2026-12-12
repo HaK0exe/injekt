@@ -1,4 +1,4 @@
-use super::inject::{inject_body_param, inject_param, inject_with_marker};
+use super::inject::{inject_body_param, inject_param, inject_path_param, inject_with_marker};
 use super::opts::ProbeOpts;
 use crate::http::client::RequestSpec;
 use crate::target::markers::MarkerSet;
@@ -70,6 +70,26 @@ pub fn build_injection_spec_with_raw(
                 .and_then(|r| Method::from_bytes(r.method.as_bytes()).ok())
                 .unwrap_or(Method::GET);
             Some(RequestSpec::new(method, url))
+        }
+        ParameterLocation::Path(index) => {
+            // Fail closed when the segment no longer exists (target was
+            // rewritten after collection): never send an un-injected
+            // request and score it as a negative.
+            let segment_count = target.inner().path_segments().map_or(0, Iterator::count);
+            if *index >= segment_count {
+                tracing::warn!(param=%param.key(), "path segment index out of range, skipping probe");
+                return None;
+            }
+            let url = inject_path_param(target, *index, payload, &safe, skip);
+            // Preserve method/headers/body from the raw request when
+            // present (REST `POST /users/1` keeps its body); bare target
+            // scans stay GET.
+            let mut spec = match raw {
+                Some(r) => request_spec_from_raw(target, r),
+                None => RequestSpec::new(Method::GET, url.clone()),
+            };
+            spec.url = url;
+            Some(spec)
         }
         ParameterLocation::Body => {
             let (method, body_str, mut headers) =

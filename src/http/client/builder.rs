@@ -292,6 +292,7 @@ impl ClientBuilder<HasTimeout> {
             time_slots: Arc::new(Semaphore::new(TIME_POOL_SLOTS)),
             throttle_403: Arc::new(AtomicU64::new(0)),
             throttle_429: Arc::new(AtomicU64::new(0)),
+            extra_wire_requests: Arc::new(AtomicU64::new(0)),
             redirect_policy: self.redirect_policy,
             allow_private: self.allow_private,
             user_headers: self.user_headers,

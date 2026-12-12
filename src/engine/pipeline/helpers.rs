@@ -44,8 +44,15 @@ pub(super) async fn absorb_detectability(
         return;
     }
     let (c403, c429) = client.take_detectability_counts();
-    if c403 != 0 || c429 != 0 {
-        state.write().await.add_detectability(c403, c429);
+    // Extra wire requests (retries + redirect hops) drained into the
+    // same total callers increment once per logical send: the reported
+    // request count then equals requests actually emitted, not logical
+    // sends. (A 500 probe replayed 3 times used to count once.)
+    let extra = client.take_extra_wire_requests();
+    if c403 != 0 || c429 != 0 || extra != 0 {
+        let mut st = state.write().await;
+        st.add_detectability(c403, c429);
+        st.add_requests(extra);
     }
 }
 
@@ -179,6 +186,7 @@ pub(super) fn select_params(
     }
     // Always include real query params even when markers present (fixes #6)
     params.extend(crate::target::parameters::collect_from_url_query(target));
+    params.extend(crate::target::parameters::collect_from_url_path(target));
     // Body params from --raw-file or --data (synthetic raw)
     if let Some(raw) = raw_request {
         params.extend(crate::target::parameters::collect_from_raw_request(raw));

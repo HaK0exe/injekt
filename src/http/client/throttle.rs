@@ -15,6 +15,23 @@ impl HttpClient {
         }
     }
 
+    /// Record one wire request beyond the first attempt of a logical
+    /// send (a retry replay or a redirect hop). See the
+    /// `extra_wire_requests` field doc.
+    pub(super) fn record_extra_wire_request(&self) {
+        self.extra_wire_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Drain the extra wire-request counter (take-semantics, like
+    /// [`Self::take_detectability_counts`]). The orchestrator adds the
+    /// drained value to `SessionState::request_count`, which callers
+    /// increment once per logical send, so the reported total equals
+    /// logical sends + retries + redirect hops = requests emitted.
+    #[must_use]
+    pub fn take_extra_wire_requests(&self) -> u64 {
+        self.extra_wire_requests.swap(0, Ordering::Relaxed)
+    }
+
     /// Drain the per-run detectability counters as `(403, 429)` (C10, bench
     /// Annexe A `detectability`). Take-semantics (`swap(0)`) so the
     /// orchestrator absorbs each run exactly once, even when the client is

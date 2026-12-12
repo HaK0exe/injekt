@@ -15,7 +15,7 @@ pub use filters::{
 pub use headers::{headers_preserving_raw, headers_preserving_raw_keep_ct};
 pub use inject::{
     inject_body_param, inject_multipart_field, inject_param, inject_param_or_marker,
-    inject_with_marker,
+    inject_path_param, inject_with_marker,
 };
 pub use opts::ProbeOpts;
 pub use raw::synthetic_raw_from_data;

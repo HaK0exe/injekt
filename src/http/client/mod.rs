@@ -60,6 +60,14 @@ pub struct HttpClient {
     /// [`Self::take_detectability_counts`].
     throttle_403: Arc<AtomicU64>,
     throttle_429: Arc<AtomicU64>,
+    /// Wire requests beyond the first attempt of each logical send:
+    /// retries (e.g. a 500 probe replayed up to `max_retries` times) and
+    /// redirect hops. Callers count one logical request per send in
+    /// `SessionState::request_count`; the orchestrator drains this
+    /// counter into the same total so the reported count equals the
+    /// requests actually emitted. Drained via
+    /// [`Self::take_extra_wire_requests`].
+    extra_wire_requests: Arc<AtomicU64>,
     redirect_policy: RedirectPolicy,
     allow_private: bool,
     user_headers: HeaderMap,
@@ -81,6 +89,10 @@ impl core::fmt::Debug for HttpClient {
             .field("timeouts", &self.timeouts)
             .field("throttle_403", &self.throttle_403.load(Ordering::Relaxed))
             .field("throttle_429", &self.throttle_429.load(Ordering::Relaxed))
+            .field(
+                "extra_wire_requests",
+                &self.extra_wire_requests.load(Ordering::Relaxed),
+            )
             .field("redirect_policy", &self.redirect_policy)
             .field("allow_private", &self.allow_private)
             .field("user_headers", &"[REDACTED]")

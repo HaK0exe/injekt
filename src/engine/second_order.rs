@@ -149,14 +149,17 @@ pub(crate) async fn run_second_order(
         .filter(|p| {
             matches!(
                 p.location,
-                ParameterLocation::Query | ParameterLocation::Body | ParameterLocation::Header(_)
+                ParameterLocation::Query
+                    | ParameterLocation::Body
+                    | ParameterLocation::Header(_)
+                    | ParameterLocation::Path(_)
             )
         })
         .take(max_stores)
         .cloned()
         .collect();
     if candidates.is_empty() {
-        debug!("second-order: no Body/Query/Header params to store, 0 extra requests");
+        debug!("second-order: no Body/Query/Header/Path params to store, 0 extra requests");
         return Ok(());
     }
     info!(

@@ -289,7 +289,15 @@ impl SessionState {
     }
 
     pub fn increment_requests(&mut self) {
-        self.request_count = self.request_count.wrapping_add(1);
+        self.add_requests(1);
+    }
+
+    /// Add `n` emitted requests to the run total. Used to absorb the
+    /// HTTP client's extra wire requests (retries + redirect hops) on
+    /// top of the one logical increment per send, so the reported
+    /// `request_count` equals requests actually emitted.
+    pub fn add_requests(&mut self, n: u64) {
+        self.request_count = self.request_count.wrapping_add(n);
     }
 
     #[must_use]

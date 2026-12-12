@@ -248,3 +248,91 @@ async fn scrubber_redacts_sensitive() {
     assert!(out.contains("[REDACTED]"));
     assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
 }
+
+/// Request-counter regression: a 500 response is retried
+/// (`RetryPolicy::should_retry` on 500, default `max_retries=3`), so one
+/// logical send emits 4 wire requests. Callers count the logical send
+/// once; `take_extra_wire_requests` must report the other 3 so the
+/// reported total equals requests the server received.
+#[tokio::test]
+async fn extra_wire_requests_counts_500_retries() {
+    use wiremock::matchers::path;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/boom"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("sql error"))
+        .mount(&server)
+        .await;
+    let client = lab_client();
+    let cancel = CancellationToken::new();
+    let spec = RequestSpec::new(Method::GET, format!("{}/boom", server.uri()));
+    let resp = client.send_with_retry(spec, &cancel).await.expect("resp");
+    assert_eq!(resp.status(), 500);
+    let received = server.received_requests().await.expect("requests").len();
+    assert_eq!(received, 4, "1 initial + 3 retries");
+    assert_eq!(
+        client.take_extra_wire_requests(),
+        3,
+        "logical count (1) + extra (3) must equal wire requests ({received})"
+    );
+    // Take-semantics: second drain is empty.
+    assert_eq!(client.take_extra_wire_requests(), 0);
+}
+
+/// Redirect hops are wire requests too: one logical send following one
+/// 302 emits 2 requests, so exactly 1 extra must be reported.
+#[tokio::test]
+async fn extra_wire_requests_counts_redirect_hop() {
+    use wiremock::matchers::path;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/redir"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/target"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/target"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&server)
+        .await;
+    let client = lab_client();
+    let cancel = CancellationToken::new();
+    let spec = RequestSpec::new(Method::GET, format!("{}/redir", server.uri()));
+    let resp = client.send_with_retry(spec, &cancel).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    let received = server.received_requests().await.expect("requests").len();
+    assert_eq!(received, 2);
+    assert_eq!(client.take_extra_wire_requests(), 1);
+}
+
+/// Recon attribution regression: extra wire requests accumulated on a
+/// shared client before the scan phase (e.g. crawl retries) must not
+/// leak into the scan report's `request_count`.
+#[tokio::test]
+async fn scan_candidates_discards_pre_scan_extra_wire_requests() {
+    use wiremock::matchers::path;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/boom"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("sql error"))
+        .mount(&server)
+        .await;
+    let client = lab_client();
+    let cancel = CancellationToken::new();
+    // Simulate the crawl phase: one logical send, 3 retry extras.
+    let spec = RequestSpec::new(Method::GET, format!("{}/boom", server.uri()));
+    let resp = client.send_with_retry(spec, &cancel).await.expect("resp");
+    assert_eq!(resp.status(), 500);
+    let report = injekt::recon::discovery::scan_candidates(
+        Vec::new(),
+        injekt::engine::orchestrator::EngineConfig::default(),
+        client,
+        cancel,
+    )
+    .await;
+    assert_eq!(report.candidates_tested, 0);
+    assert_eq!(
+        report.request_count, 0,
+        "crawl-phase extras must not be attributed to the scan"
+    );
+}

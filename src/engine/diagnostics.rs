@@ -41,6 +41,13 @@ pub const RATE_LIMIT_COUNT_MIN: u64 = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InconclusiveCause {
+    /// Le filtre `-p` n'a matché aucun paramètre collecté : rien n'a été
+    /// testé, un verdict CLEAN serait mensonger. Porte les noms demandés
+    /// comme preuve (scrubbés à la sortie comme le reste du diagnostic).
+    NoParametersTested {
+        /// Valeurs `-p` demandées par l'opérateur.
+        filter: Vec<String>,
+    },
     /// Les échantillons baseline ne s'accordent pas (statuses ou corps
     /// différents) : l'oracle de comparaison est inutilisable. Porte les
     /// statuses observés (ordre chronologique) comme preuve.
@@ -80,6 +87,7 @@ impl InconclusiveCause {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::NoParametersTested { .. } => "NoParametersTested",
             Self::UnstableBaseline { .. } => "UnstableBaseline",
             Self::BaselineUnreachable => "BaselineUnreachable",
             Self::WafBlocked { .. } => "WafBlocked",
@@ -108,6 +116,8 @@ impl fmt::Display for InconclusiveCause {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DiagSignals {
+    /// Valeurs `-p` quand le filtre n'a matché aucun paramètre (vide sinon).
+    pub no_parameters_filter: Vec<String>,
     /// Statuses baseline quand `!Baseline::is_stable()` (vide sinon).
     pub unstable_statuses: Vec<u16>,
     /// `baseline_all_error` (tous les échantillons en 5xx).
@@ -192,6 +202,12 @@ impl Diagnostic {
             // Ctrl+C : interruption volontaire, l'état terminal est
             // `Cancelled` — conseiller un rejeu n'a pas de sens.
             return None;
+        } else if !signals.no_parameters_filter.is_empty() {
+            // Rien n'a été testé : prioritaire sur tout signal baseline,
+            // le run s'arrête avant même la baseline.
+            InconclusiveCause::NoParametersTested {
+                filter: signals.no_parameters_filter.clone(),
+            }
         } else if !signals.unstable_statuses.is_empty() {
             InconclusiveCause::UnstableBaseline {
                 statuses: signals.unstable_statuses.clone(),
@@ -260,6 +276,9 @@ impl Serialize for Diagnostic {
 
 fn evidence_for(cause: &InconclusiveCause) -> String {
     match cause {
+        InconclusiveCause::NoParametersTested { filter } => format!(
+            "parameter filter {filter:?} matched 0 collected parameters — nothing was tested"
+        ),
         InconclusiveCause::UnstableBaseline { statuses } => format!(
             "baseline samples disagree (statuses {statuses:?}) — comparison oracle unusable"
         ),
@@ -286,6 +305,9 @@ fn evidence_for(cause: &InconclusiveCause) -> String {
 
 fn why_for(cause: &InconclusiveCause) -> String {
     match cause {
+        InconclusiveCause::NoParametersTested { .. } => {
+            "no parameter was probed, so a clean verdict would be false assurance; check the -p names against the target (query/body/header/cookie names, path ids are named <resource>_id and selectable as path:<index>), or re-run without -p to test every collected parameter".to_owned()
+        }
         InconclusiveCause::UnstableBaseline { .. } => {
             "a TRUE/FALSE differential measured on a page that changes between samples cannot be told apart from application noise, so no finding could be trusted".to_owned()
         }
@@ -321,6 +343,12 @@ fn suggestion_for(argv: &[String], cause: &InconclusiveCause) -> Option<String> 
     // valable même sans argv — copiable tel quel.
     if matches!(cause, InconclusiveCause::NetworkTimeout) {
         return Some("run `injekt doctor`".to_owned());
+    }
+    if matches!(cause, InconclusiveCause::NoParametersTested { .. }) {
+        return Some(
+            "re-run without -p, or fix the -p names (path ids: <resource>_id or path:<index>)"
+                .to_owned(),
+        );
     }
     // Info pure (budget/duration) : `why` l'explique, jamais de patch.
     let patchable = matches!(

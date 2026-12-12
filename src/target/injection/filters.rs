@@ -1,8 +1,10 @@
 use crate::target::parameters::{ParameterLocation, TargetParameter};
 
 /// Filter testable parameters by `-p` selection (case-insensitive).
-/// Accepts bare names (`id`), `location:name` (`body:user`,
-/// `cookie:PHPSESSID`, `header:X-Forwarded-For`) or full keys (`id@query`).
+/// Accepts bare names (`id`, `product_id`), `location:name` (`body:user`,
+/// `cookie:PHPSESSID`, `header:X-Forwarded-For`, `path:product_id`),
+/// path segment selectors (`path:2`) or full keys (`id@query`,
+/// `product_id@path:2`).
 /// Empty filter returns all params. Marker synthetics are always preserved
 /// when markers are present.
 #[must_use]
@@ -17,6 +19,28 @@ pub fn filter_params(params: Vec<TargetParameter>, filter: &[String]) -> Vec<Tar
         .collect();
     if lowered.is_empty() {
         return params;
+    }
+    // Ambiguous bare name: `-p user_id` matching several locations
+    // (e.g. `/users/1/users/2`, or a query param shadowing a path
+    // param) selects all of them. Warn so the operator can narrow
+    // with a full key (`user_id@path:1`) instead of silently testing
+    // more parameters than intended.
+    for f in &lowered {
+        if f.contains(':') || f.contains('@') {
+            continue;
+        }
+        let matches: Vec<String> = params
+            .iter()
+            .filter(|p| !p.name.starts_with("marker_") && p.name.to_ascii_lowercase() == *f)
+            .map(crate::target::parameters::TargetParameter::key)
+            .collect();
+        if matches.len() > 1 {
+            tracing::warn!(
+                filter = %f,
+                matches = ?matches,
+                "parameter filter name is ambiguous, all matches selected; use a full key to narrow"
+            );
+        }
     }
     params
         .into_iter()
@@ -40,6 +64,11 @@ pub fn filter_params(params: Vec<TargetParameter>, filter: &[String]) -> Vec<Tar
                         // `header:X-Forwarded-For` matches header params by
                         // header name; full `header:h` display also accepted.
                         loc == "header" && (name_l == n || h.to_ascii_lowercase() == n)
+                    }
+                    ParameterLocation::Path(index) => {
+                        // `path:product_id` (by name) and `path:2` (by
+                        // segment index) both select the path param.
+                        loc == "path" && (name_l == n || index.to_string() == n)
                     }
                     other => other.to_string().to_ascii_lowercase() == loc && name_l == n,
                 }
