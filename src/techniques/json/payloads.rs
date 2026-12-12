@@ -197,6 +197,16 @@ pub fn json_payloads_for(dbms: Option<&str>) -> Vec<JsonPayload> {
 /// `variables` instead of the query text (WAFs keyed on `query:` miss it,
 /// resolvers still interpolate it — cf. Praetorian 2024 GraphQL→Postgres
 /// `SQLi` via search-term argument).
+/// GraphQL `Name` grammar: `[_A-Za-z][_0-9A-Za-z]*`.
+fn is_valid_graphql_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
 #[must_use]
 pub fn graphql_envelope(variable: &str, payload: &str) -> String {
     // Build through serde_json: interpolating the payload raw produced
@@ -204,6 +214,14 @@ pub fn graphql_envelope(variable: &str, payload: &str) -> String {
     // probes embed `{"k":1}`), so those probes never reached a resolver.
     // The declared variable must also match the `variables` key, or every
     // server answers a variable-coercion error instead of running the query.
+    // The variable name is interpolated into the query text, so only
+    // accept a valid GraphQL name; anything else falls back to `id`
+    // instead of breaking (or injecting into) the query document.
+    let variable = if is_valid_graphql_name(variable) {
+        variable
+    } else {
+        "id"
+    };
     serde_json::json!({
         "query": format!("query(${variable}: String){{node(id: ${variable}){{id}}}}"),
         "variables": { variable: payload },
@@ -389,6 +407,11 @@ mod tests {
                 assert!(probe.contains("\"id\":"), "{probe}");
             }
         }
+        // Invalid variable names fall back to `id` instead of
+        // injecting into the query document.
+        let env = graphql_envelope("id) { secret } #", "1");
+        assert!(env.contains("query($id: String)"), "{env}");
+        assert!(!env.contains("secret"), "{env}");
         let env = graphql_envelope("id", "\"quoted\"");
         assert!(
             serde_json::from_str::<serde_json::Value>(&env).is_ok(),

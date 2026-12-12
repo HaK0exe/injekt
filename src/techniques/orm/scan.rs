@@ -174,15 +174,39 @@ impl Technique for OrmTechnique {
                     }
                     let mut r = detector.evaluate_error(&body);
                     if r.is_vulnerable {
-                        // Junk control: no SQL syntax, same tamper/opts
-                        // path. A healthy app leaking its ORM name in
-                        // validation errors answers both identically,
-                        // which must not become a finding.
-                        let control_probe =
-                            build_final_payload_with_rng("injektcontrol", trans, popts, &mut rng);
-                        let (control_raw, _cms, _cstatus) = ctx.fetch(&control_probe).await;
+                        // Junk control: no SQL syntax, same tamper path
+                        // but *without* user prefix/suffix — a prefix
+                        // like `'` would turn the junk into syntax and
+                        // break the control. A healthy app leaking its
+                        // ORM name in validation errors answers both
+                        // identically, which must not become a finding.
+                        let mut control_opts = popts.clone();
+                        control_opts.prefix = None;
+                        control_opts.suffix = None;
+                        let control_probe = build_final_payload_with_rng(
+                            "injektcontrol",
+                            trans,
+                            &control_opts,
+                            &mut rng,
+                        );
+                        let (control_raw, _cms, control_status) = ctx.fetch(&control_probe).await;
                         let control_body = matcher.pre_process(&control_raw);
-                        r = detector.evaluate_error_with_control(&body, &control_body);
+                        // Fail closed: a control that timed out
+                        // (status 0) or hit an ignored status proves
+                        // nothing, so the error finding is dropped
+                        // rather than emitted.
+                        if control_status == 0 || is_ignored(control_status, ignore_codes) {
+                            debug!(
+                                param = param.key(),
+                                control_status, "orm error control inconclusive, finding dropped"
+                            );
+                        }
+                        r = detector.evaluate_error_with_control_status(
+                            &body,
+                            &control_body,
+                            control_status,
+                            ignore_codes,
+                        );
                     }
                     if r.is_vulnerable {
                         if matcher.matches(&body, status) == Some(false) {

@@ -146,10 +146,24 @@ impl Technique for GraphqlTechnique {
                     // endpoint without `node` answers both with the same
                     // validation error, which must not become a finding.
                     let control = graphql_envelope("id", "1");
-                    let (control_raw, _cms, _cstatus) =
+                    let (control_raw, _cms, control_status) =
                         send_graphql(client, state, cancel, target_str, raw, &control).await;
                     let control_body = matcher.pre_process(&control_raw);
-                    r = detector.evaluate_error_with_control(&body, &control_body);
+                    // Fail closed: a control that timed out (status 0)
+                    // or hit an ignored status proves nothing, so the
+                    // error finding is dropped rather than emitted.
+                    if control_status == 0 || ignore_codes.contains(&control_status) {
+                        debug!(
+                            param = ctx.param.key(),
+                            control_status, "graphql error control inconclusive, finding dropped"
+                        );
+                    }
+                    r = detector.evaluate_error_with_control_status(
+                        &body,
+                        &control_body,
+                        control_status,
+                        ignore_codes,
+                    );
                 }
                 if r.is_vulnerable {
                     let finding = Finding::new(
