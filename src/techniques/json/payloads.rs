@@ -197,11 +197,36 @@ pub fn json_payloads_for(dbms: Option<&str>) -> Vec<JsonPayload> {
 /// `variables` instead of the query text (WAFs keyed on `query:` miss it,
 /// resolvers still interpolate it — cf. Praetorian 2024 GraphQL→Postgres
 /// `SQLi` via search-term argument).
+/// GraphQL `Name` grammar: `[_A-Za-z][_0-9A-Za-z]*`.
+fn is_valid_graphql_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
 #[must_use]
 pub fn graphql_envelope(variable: &str, payload: &str) -> String {
-    format!(
-        "{{\"query\":\"query($v: String){{node(id: $v){{id}}}}\",\"variables\":{{\"{variable}\":\"{payload}\"}}}}"
-    )
+    // Build through serde_json: interpolating the payload raw produced
+    // invalid JSON whenever it contained a double quote (the boolean
+    // probes embed `{"k":1}`), so those probes never reached a resolver.
+    // The declared variable must also match the `variables` key, or every
+    // server answers a variable-coercion error instead of running the query.
+    // The variable name is interpolated into the query text, so only
+    // accept a valid GraphQL name; anything else falls back to `id`
+    // instead of breaking (or injecting into) the query document.
+    let variable = if is_valid_graphql_name(variable) {
+        variable
+    } else {
+        "id"
+    };
+    serde_json::json!({
+        "query": format!("query(${variable}: String){{node(id: ${variable}){{id}}}}"),
+        "variables": { variable: payload },
+    })
+    .to_string()
 }
 
 /// One GraphQL variable probe per DBMS (mysql/postgres), built from the
@@ -367,6 +392,31 @@ mod tests {
         let env = graphql_envelope("id", "PAYLOAD");
         assert!(env.contains("\"query\""), "{env}");
         assert!(env.contains("\"variables\""), "{env}");
+    }
+
+    #[test]
+    fn graphql_envelope_is_valid_json_with_matching_variable() {
+        // Regression: raw interpolation made the boolean probes invalid
+        // JSON (`{"k":1}` unescaped) and declared `$v` while sending
+        // `variables.id`, so no probe ever reached a resolver.
+        for p in graphql_probes_for(None) {
+            for probe in [&p.true_payload, &p.false_payload, &p.error_payload] {
+                let parsed: Result<serde_json::Value, _> = serde_json::from_str(probe);
+                assert!(parsed.is_ok(), "envelope must parse as JSON: {probe}");
+                assert!(probe.contains("query($id: String)"), "{probe}");
+                assert!(probe.contains("\"id\":"), "{probe}");
+            }
+        }
+        // Invalid variable names fall back to `id` instead of
+        // injecting into the query document.
+        let env = graphql_envelope("id) { secret } #", "1");
+        assert!(env.contains("query($id: String)"), "{env}");
+        assert!(!env.contains("secret"), "{env}");
+        let env = graphql_envelope("id", "\"quoted\"");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&env).is_ok(),
+            "{env}"
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::{
     session::state::{Finding, SessionState, TechniqueKind},
     target::raw_request::RawRequest,
     techniques::{
-        json::payloads::{JsonPayload, graphql_probes_for},
+        json::payloads::{JsonPayload, graphql_envelope, graphql_probes_for},
         payload_opts::PayloadOpts,
     },
 };
@@ -140,7 +140,31 @@ impl Technique for GraphqlTechnique {
                 send_graphql(client, state, cancel, target_str, raw, &error_payload).await;
             let body = matcher.pre_process(&raw_body);
             if !ignore_codes.contains(&status) {
-                let r = detector.evaluate_error(&body);
+                let mut r = detector.evaluate_error(&body);
+                if r.is_vulnerable {
+                    // Junk control: same envelope, benign value. A healthy
+                    // endpoint without `node` answers both with the same
+                    // validation error, which must not become a finding.
+                    let control = graphql_envelope("id", "1");
+                    let (control_raw, _cms, control_status) =
+                        send_graphql(client, state, cancel, target_str, raw, &control).await;
+                    let control_body = matcher.pre_process(&control_raw);
+                    // Fail closed: a control that timed out (status 0)
+                    // or hit an ignored status proves nothing, so the
+                    // error finding is dropped rather than emitted.
+                    if control_status == 0 || ignore_codes.contains(&control_status) {
+                        debug!(
+                            param = ctx.param.key(),
+                            control_status, "graphql error control inconclusive, finding dropped"
+                        );
+                    }
+                    r = detector.evaluate_error_with_control_status(
+                        &body,
+                        &control_body,
+                        control_status,
+                        ignore_codes,
+                    );
+                }
                 if r.is_vulnerable {
                     let finding = Finding::new(
                         ctx.target.as_str(),
