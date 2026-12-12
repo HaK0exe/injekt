@@ -22,6 +22,11 @@ pub(crate) fn param_from_finding(finding: &Finding) -> TargetParameter {
         ParameterLocation::Cookie
     } else if let Some(h) = loc_str.strip_prefix("header:") {
         ParameterLocation::Header(h.to_owned())
+    } else if let Some(index) = loc_str
+        .strip_prefix("path:")
+        .and_then(|i| i.parse::<usize>().ok())
+    {
+        ParameterLocation::Path(index)
     } else {
         ParameterLocation::Query
     };

@@ -1,6 +1,6 @@
 use super::headers::{headers_preserving_raw, headers_preserving_raw_keep_ct};
 use crate::target::markers::MarkerSet;
-use crate::target::parameters::TargetParameter;
+use crate::target::parameters::{ParameterLocation, TargetParameter};
 use crate::target::url::TargetUrl;
 use crate::techniques::payload_opts::encode_with_safe_chars;
 use crate::techniques::request_tamper::hpp_body_str;
@@ -49,6 +49,33 @@ pub fn inject_param(
         .collect::<Vec<_>>()
         .join("&");
     url.set_query(Some(&query));
+    url.to_string()
+}
+
+/// Replace the path segment at `index` with the percent-encoded payload
+/// (`/api/Products/1` + `1' AND '1'='1` →
+/// `/api/Products/1%27%20AND%20%271%27%3D%271`). Encoding honours
+/// `--safe-chars` / `--skip-urlencode` exactly like query injection.
+/// An out-of-range index returns the target unchanged; callers that must
+/// fail closed check the index against the segment count first
+/// (`build_injection_spec_with_raw` does).
+#[must_use]
+pub fn inject_path_param(
+    target: &TargetUrl,
+    index: usize,
+    payload: &str,
+    safe: &[char],
+    skip_urlencode: bool,
+) -> String {
+    let mut url = target.inner().clone();
+    let mut segments: Vec<String> = url
+        .path_segments()
+        .map_or_else(Vec::new, |segs| segs.map(ToOwned::to_owned).collect());
+    let Some(slot) = segments.get_mut(index) else {
+        return url.to_string();
+    };
+    *slot = encode_with_safe_chars(payload, safe, skip_urlencode);
+    url.set_path(&format!("/{}", segments.join("/")));
     url.to_string()
 }
 
@@ -109,6 +136,8 @@ pub fn inject_param_or_marker(
 ) -> String {
     if marker_set.has_any() && param.name.starts_with("marker_") {
         inject_with_marker(target_str, payload, marker_set)
+    } else if let ParameterLocation::Path(index) = param.location {
+        inject_path_param(target, index, payload, &[], false)
     } else {
         inject_param(target, param, payload, &[], false)
     }

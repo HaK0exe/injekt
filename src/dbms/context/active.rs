@@ -399,6 +399,29 @@ pub(super) fn build_spec_for_context(
                 .unwrap_or(Method::GET);
             RequestSpec::new(method, target.as_str().to_owned()).with_headers(headers)
         }
+        ParameterLocation::Path(index) => {
+            let url =
+                crate::target::injection::inject_path_param(target, *index, payload, &[], false);
+            let mut headers = http::HeaderMap::new();
+            if let Some(r) = raw {
+                for (k, v) in &r.headers {
+                    if let (Ok(name), Ok(val)) = (
+                        http::HeaderName::from_bytes(k.as_bytes()),
+                        http::HeaderValue::from_str(v),
+                    ) {
+                        headers.insert(name, val);
+                    }
+                }
+            }
+            let method = raw
+                .and_then(|r| Method::from_bytes(r.method.as_bytes()).ok())
+                .unwrap_or(Method::GET);
+            let mut spec = RequestSpec::new(method, url).with_headers(headers);
+            if let Some(body) = raw.and_then(|r| r.body.as_ref()) {
+                spec = spec.with_body(body.as_bytes().to_vec());
+            }
+            spec
+        }
         ParameterLocation::Cookie => {
             let mut headers = http::HeaderMap::new();
             let mut cookies: Vec<(String, String)> = Vec::new();

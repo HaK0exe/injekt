@@ -88,6 +88,14 @@ pub async fn scan_candidates(
     bar.finish_with_message("recon scan done");
     // Single drain of the shared client's throttle counters: run-wide
     // aggregate (per-engine attribution is meaningless under concurrency).
+    // Shared-client extra wire requests (retries + redirect hops):
+    // per-engine states counted logical sends only, so the aggregate
+    // total needs the drained extras to equal requests emitted.
+    {
+        let extra = client.take_extra_wire_requests();
+        let mut count = requests.lock().await;
+        *count = count.saturating_add(extra);
+    }
     let (detect_403, detect_429) = client.take_detectability_counts();
     if detect_403 != 0 || detect_429 != 0 {
         tracing::info!(

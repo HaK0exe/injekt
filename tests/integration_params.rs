@@ -115,3 +115,42 @@ fn synthetic_raw_json_sets_content_type_and_keys() {
     assert_eq!(direct.len(), 1);
     assert_eq!(direct[0].name, "a");
 }
+
+#[test]
+fn path_param_collected_injected_and_filterable() {
+    use injekt::target::injection::inject_path_param;
+    use injekt::target::parameters::collect_from_url_path;
+    use injekt::target::url::TargetUrl;
+
+    let target = TargetUrl::parse("http://127.0.0.1/api/Products/1?x=2", true).expect("url");
+    let params = collect_from_url_path(&target);
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].name, "product_id");
+    assert_eq!(params[0].location, ParameterLocation::Path(2));
+
+    // Injection replaces the id segment, percent-encoded, query preserved.
+    let url = inject_path_param(&target, 2, "1' AND '1'='1", &[], false);
+    assert_eq!(
+        url,
+        "http://127.0.0.1/api/Products/1%27%20AND%20%271%27%3D%271?x=2"
+    );
+
+    // `-p` selects it by bare name, by `path:<name>`, by `path:<index>`
+    // and by full key — all case-insensitive.
+    for filter in [
+        "product_id",
+        "PRODUCT_ID",
+        "path:product_id",
+        "path:2",
+        "product_id@path:2",
+    ] {
+        let out = filter_params(params.clone(), &[filter.to_owned()]);
+        assert_eq!(out.len(), 1, "filter {filter} should match the path param");
+    }
+    // A different index/name does not match.
+    assert_eq!(
+        filter_params(params.clone(), &["path:1".to_owned()]).len(),
+        0
+    );
+    assert_eq!(filter_params(params, &["user_id".to_owned()]).len(), 0);
+}

@@ -142,6 +142,7 @@ pub fn params_for_target_offline(
         ));
     }
     params.extend(crate::target::parameters::collect_from_url_query(&target));
+    params.extend(crate::target::parameters::collect_from_url_path(&target));
     if let Some(r) = raw {
         params.extend(collect_from_raw_request(r));
     }

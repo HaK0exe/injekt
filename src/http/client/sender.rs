@@ -148,7 +148,7 @@ impl HttpClient {
         let mut elapsed_send: Duration;
         loop {
             let (resp, hop_elapsed, hop_attempts) = self
-                .send_single_with_retry_timed(&current, class, include_user, cancel)
+                .send_single_with_retry_timed(&current, class, include_user, hops > 0, cancel)
                 .await?;
             attempts = attempts.saturating_add(hop_attempts);
             elapsed_send = hop_elapsed;
@@ -233,6 +233,7 @@ impl HttpClient {
         spec: &RequestSpec,
         class: RequestClass,
         include_user: bool,
+        first_attempt_is_extra: bool,
         cancel: &CancellationToken,
     ) -> Result<(reqwest::Response, Duration, u32), ClientError> {
         let class_timeout = self.timeouts.for_class(class);
@@ -244,6 +245,14 @@ impl HttpClient {
                 return Err(ClientError::Cancelled);
             }
             let req = self.build_request(spec, include_user).await;
+            // Wire accounting: every attempt after the first of a logical
+            // send (retry replay, redirect hop) is an extra emitted
+            // request the caller's single logical increment does not
+            // cover. Counted before `send()` so a mid-send cancellation
+            // still accounts for the request that left the process.
+            if attempts > 0 || first_attempt_is_extra {
+                self.record_extra_wire_request();
+            }
 
             // per-request timeout covers send() only; jitter/rate-limit already done.
             // `send_start` bounds only the `timeout(class_timeout, req.send())`

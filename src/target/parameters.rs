@@ -10,6 +10,10 @@ pub enum ParameterLocation {
     Body,
     Header(String),
     Cookie,
+    /// URL path segment, by 0-based segment index
+    /// (`/api/Products/1` → `Path(2)`). Only id-like segments are
+    /// auto-collected (see [`collect_from_url_path`]).
+    Path(usize),
 }
 
 impl core::fmt::Display for ParameterLocation {
@@ -19,6 +23,7 @@ impl core::fmt::Display for ParameterLocation {
             Self::Body => write!(f, "body"),
             Self::Header(h) => write!(f, "header:{h}"),
             Self::Cookie => write!(f, "cookie"),
+            Self::Path(index) => write!(f, "path:{index}"),
         }
     }
 }
@@ -60,6 +65,130 @@ pub fn collect_from_url_query(url: &crate::target::url::TargetUrl) -> Vec<Target
         .into_iter()
         .map(|(k, v)| TargetParameter::new(k, ParameterLocation::Query, v))
         .collect()
+}
+
+/// Collect id-like URL path segments as injectable parameters.
+///
+/// REST routes carry the identifier in the path (`/api/Products/1`,
+/// `/rest/track-order/5267-1234`); without this they were invisible to
+/// `-p` selection and to the default scan. Only id-like segments are
+/// collected — pure numbers, UUIDs, long hex, and digit-bearing slugs
+/// (`5267-1234`) — never static route words, so existing scans do not
+/// explode in request count. Version segments (`v2`) are static.
+///
+/// Naming convention (stable, `-p` matching is case-insensitive): the
+/// previous segment, lowercased, `-` → `_`, singularized by dropping a
+/// trailing `s` (`Products` → `product_id`, `track-order` →
+/// `track_order_id`); when there is no usable previous segment the name
+/// is `path_<index>`. Every path param is also selectable as
+/// `path:<index>` and by its full key (`product_id@path:2`).
+#[must_use]
+pub fn collect_from_url_path(url: &crate::target::url::TargetUrl) -> Vec<TargetParameter> {
+    let segments: Vec<&str> = url
+        .inner()
+        .path_segments()
+        .map_or_else(Vec::new, Iterator::collect);
+    let mut out = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.is_empty() || !is_id_like_segment(segment) {
+            continue;
+        }
+        let name = index
+            .checked_sub(1)
+            .and_then(|prev| segments.get(prev))
+            .and_then(|prev| path_param_name(prev))
+            .unwrap_or_else(|| format!("path_{index}"));
+        out.push(TargetParameter::new(
+            name,
+            ParameterLocation::Path(index),
+            (*segment).to_owned(),
+        ));
+    }
+    out
+}
+
+/// `Products` → `product_id`; `None` when the previous segment is not a
+/// usable resource word (empty, id-like itself, or punctuation only).
+fn path_param_name(previous: &str) -> Option<String> {
+    if previous.is_empty() || is_id_like_segment(previous) {
+        return None;
+    }
+    let mut base: String = previous
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while base.starts_with('_') {
+        base.remove(0);
+    }
+    while base.ends_with('_') {
+        base.pop();
+    }
+    if base.is_empty() || !base.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    // Naive singularization: `products` → `product`, `categories` →
+    // `category`; `status`/`class` keep their final `s` (`ss`/`us`).
+    if let Some(stem) = base.strip_suffix("ies") {
+        base = format!("{stem}y");
+    } else if base.len() > 3
+        && base.ends_with('s')
+        && !base.ends_with("ss")
+        && !base.ends_with("us")
+    {
+        base.pop();
+    }
+    Some(format!("{base}_id"))
+}
+
+/// Id-like path segment: pure number, UUID, long hex (≥16), or a
+/// digit-bearing slug (`5267-1234`, `order-42`). Static words and
+/// version segments (`v2`) are not id-like.
+#[must_use]
+pub fn is_id_like_segment(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    if segment.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // Version segment (`v1`, `v2`, …): static route, never an id.
+    if segment.len() <= 4
+        && segment.starts_with(['v', 'V'])
+        && segment[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    // UUID: 8-4-4-4-12 hex groups.
+    let groups: Vec<&str> = segment.split('-').collect();
+    if groups.len() == 5
+        && groups
+            .iter()
+            .zip([8_usize, 4, 4, 4, 12])
+            .all(|(g, len)| g.len() == len && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    // Long hex token (object ids, hashes).
+    if segment.len() >= 16 && segment.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    // Digit-bearing slug: alphanumerics plus `-`/`_`, at least one digit
+    // and one separator or letter/digit mix (`5267-1234`, `abc123def`).
+    // Pure words and dotted filenames (`report2024.pdf`) stay static.
+    segment.len() >= 3
+        && segment.bytes().any(|b| b.is_ascii_digit())
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && segment
+            .bytes()
+            .any(|b| b.is_ascii_alphabetic() || b == b'-')
 }
 
 #[must_use]
@@ -311,6 +440,48 @@ mod tests {
                 .collect::<HashMap<_, _>>(),
             body: body.map(str::to_owned),
             http_version: "HTTP/1.1".to_owned(),
+        }
+    }
+
+    fn url(input: &str) -> crate::target::url::TargetUrl {
+        crate::target::url::TargetUrl::parse(input, true).expect("url")
+    }
+
+    #[test]
+    fn collects_numeric_path_segment_named_after_resource() {
+        let params = collect_from_url_path(&url("http://127.0.0.1/api/Products/1"));
+        assert_eq!(params.len(), 1, "got {params:?}");
+        assert_eq!(params[0].name, "product_id");
+        assert_eq!(params[0].location, ParameterLocation::Path(2));
+        assert_eq!(params[0].original_value, "1");
+        assert_eq!(params[0].key(), "product_id@path:2");
+    }
+
+    #[test]
+    fn collects_uuid_and_digit_slug_path_segments() {
+        let params = collect_from_url_path(&url(
+            "http://127.0.0.1/users/550e8400-e29b-41d4-a716-446655440000",
+        ));
+        assert_eq!(params.len(), 1, "got {params:?}");
+        assert_eq!(params[0].name, "user_id");
+        let params = collect_from_url_path(&url("http://127.0.0.1/rest/track-order/5267-1234"));
+        assert_eq!(params.len(), 1, "got {params:?}");
+        assert_eq!(params[0].name, "track_order_id");
+        assert_eq!(params[0].location, ParameterLocation::Path(2));
+    }
+
+    #[test]
+    fn static_route_segments_are_not_collected() {
+        for input in [
+            "http://127.0.0.1/api/v2/users",
+            "http://127.0.0.1/rest/products/search",
+            "http://127.0.0.1/files/report2024.pdf",
+            "http://127.0.0.1/",
+        ] {
+            assert!(
+                collect_from_url_path(&url(input)).is_empty(),
+                "static route collected: {input}"
+            );
         }
     }
 

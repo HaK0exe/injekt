@@ -61,6 +61,34 @@ pub(crate) async fn run_internal(
     let candidate_param = candidate.map(crate::recon::ParameterCandidate::target_parameter);
     let raw_request = build_raw_request(config, candidate);
 
+    // Parameter selection is pure: run it before the baseline so a `-p`
+    // filter that matches nothing stops the run as INCONCLUSIVE with a
+    // diagnostic in the report, instead of burning baseline requests
+    // and finishing CLEAN with zero parameters tested.
+    let (marker_set, to_test) = select_params(
+        config,
+        target_str,
+        &target,
+        raw_request.as_ref(),
+        candidate_param.as_ref(),
+    );
+    if to_test.is_empty() {
+        warn!(
+            filter=?config.test_params,
+            "parameter filter matched 0 params — nothing to test, run inconclusive"
+        );
+        let diagnostic = crate::engine::diagnostics::Diagnostic::derive(
+            &crate::engine::diagnostics::DiagSignals {
+                no_parameters_filter: config.test_params.clone(),
+                cancelled: cancel.is_cancelled(),
+                argv: config.argv.to_vec(),
+                ..crate::engine::diagnostics::DiagSignals::default()
+            },
+        );
+        state.write().await.set_inconclusive_cause(diagnostic);
+        return Ok(EngineState::Inconclusive);
+    }
+
     let baseline_started = Instant::now();
     let baseline_req_before = state.read().await.request_count();
     let (baseline, effective_tampers, effective_opts, baseline_unreachable) =
@@ -102,13 +130,6 @@ pub(crate) async fn run_internal(
         "phase context"
     );
 
-    let (marker_set, to_test) = select_params(
-        config,
-        target_str,
-        &target,
-        raw_request.as_ref(),
-        candidate_param.as_ref(),
-    );
     let raw_request = Arc::new(raw_request);
     let primary_param = to_test.first();
     let context_started = Instant::now();
