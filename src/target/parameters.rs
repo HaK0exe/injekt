@@ -72,9 +72,11 @@ pub fn collect_from_url_query(url: &crate::target::url::TargetUrl) -> Vec<Target
 /// REST routes carry the identifier in the path (`/api/Products/1`,
 /// `/rest/track-order/5267-1234`); without this they were invisible to
 /// `-p` selection and to the default scan. Only id-like segments are
-/// collected — pure numbers, UUIDs, long hex, and digit-bearing slugs
-/// (`5267-1234`) — never static route words, so existing scans do not
-/// explode in request count. Version segments (`v2`) are static.
+/// collected — pure numbers, UUIDs, long hex, numeric groups
+/// (`5267-1234`) and digit-dominant slugs — never static route words,
+/// so existing scans do not explode in request count. Version
+/// segments (`v2`), known technical words (`oauth2`, `sha256`,
+/// `utf8`, …) and ISO dates (`2026-12-12`) are static.
 ///
 /// Naming convention (stable, `-p` matching is case-insensitive): the
 /// previous segment, lowercased, `-` → `_`, singularized by dropping a
@@ -133,8 +135,12 @@ fn path_param_name(previous: &str) -> Option<String> {
         return None;
     }
     // Naive singularization: `products` → `product`, `categories` →
-    // `category`; `status`/`class` keep their final `s` (`ss`/`us`).
-    if let Some(stem) = base.strip_suffix("ies") {
+    // `category`; `status`/`class` keep their final `s` (`ss`/`us`),
+    // and uncountables (`series`, `news`, `analysis`) are left alone
+    // instead of becoming `sery`/`new`/`analysi`.
+    if matches!(base.as_str(), "series" | "news" | "analysis") {
+        // keep as-is
+    } else if let Some(stem) = base.strip_suffix("ies") {
         base = format!("{stem}y");
     } else if base.len() > 3
         && base.ends_with('s')
@@ -146,9 +152,37 @@ fn path_param_name(previous: &str) -> Option<String> {
     Some(format!("{base}_id"))
 }
 
-/// Id-like path segment: pure number, UUID, long hex (≥16), or a
-/// digit-bearing slug (`5267-1234`, `order-42`). Static words and
-/// version segments (`v2`) are not id-like.
+/// Static technical route words that carry a digit but are never ids.
+/// Short, documented list; extend only with equally unambiguous words.
+const STATIC_TECH_SEGMENTS: &[&str] = &[
+    "oauth2", "sha1", "sha224", "sha256", "sha384", "sha512", "md5", "utf8", "utf16", "html5",
+    "css3", "base64", "base32", "2fa", "http2", "http3", "ipv4", "ipv6",
+];
+
+/// ISO calendar date `YYYY-MM-DD` (plausible month/day): a blog/archive
+/// route segment, not an identifier.
+fn is_iso_date_segment(segment: &str) -> bool {
+    let groups: Vec<&str> = segment.split('-').collect();
+    if groups.len() != 3
+        || groups[0].len() != 4
+        || groups[1].len() != 2
+        || groups[2].len() != 2
+        || !groups.iter().all(|g| g.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let month: u32 = groups[1].parse().unwrap_or(0);
+    let day: u32 = groups[2].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// Id-like path segment: pure number, UUID, long hex (≥16), numeric
+/// groups (`5267-1234`), or a digit-dominant slug (more digits than
+/// letters, e.g. `1234abc`). Static words, version segments (`v2`),
+/// known technical words (`oauth2`, `sha256`, `utf8`, `html5`,
+/// `base64`, `2fa`, …) and ISO dates (`2026-12-12`) are not id-like:
+/// collecting them would launch the full technique battery on static
+/// routes and explode the request count of existing scans.
 #[must_use]
 pub fn is_id_like_segment(segment: &str) -> bool {
     if segment.is_empty() {
@@ -162,6 +196,12 @@ pub fn is_id_like_segment(segment: &str) -> bool {
         && segment.starts_with(['v', 'V'])
         && segment[1..].bytes().all(|b| b.is_ascii_digit())
     {
+        return false;
+    }
+    if STATIC_TECH_SEGMENTS.contains(&segment.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    if is_iso_date_segment(segment) {
         return false;
     }
     // UUID: 8-4-4-4-12 hex groups.
@@ -178,17 +218,31 @@ pub fn is_id_like_segment(segment: &str) -> bool {
     if segment.len() >= 16 && segment.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
     }
-    // Digit-bearing slug: alphanumerics plus `-`/`_`, at least one digit
-    // and one separator or letter/digit mix (`5267-1234`, `abc123def`).
-    // Pure words and dotted filenames (`report2024.pdf`) stay static.
-    segment.len() >= 3
-        && segment.bytes().any(|b| b.is_ascii_digit())
-        && segment
+    // Slug: alphanumerics plus `-`/`_` only (dotted filenames like
+    // `report2024.pdf` stay static).
+    if segment.len() < 3
+        || !segment
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && segment
-            .bytes()
-            .any(|b| b.is_ascii_alphabetic() || b == b'-')
+    {
+        return false;
+    }
+    // Numeric groups separated by `-`/`_` (`5267-1234`): every group
+    // pure digits, at least two groups.
+    let num_groups: Vec<&str> = segment.split(['-', '_']).collect();
+    if num_groups.len() >= 2
+        && num_groups
+            .iter()
+            .all(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    // Digit-dominant slug: strictly more digits than letters among the
+    // alphanumerics (`1234abc`). Letter-dominant words with a digit
+    // (`oauth2`-shaped, `order42`, `abc123def`) are static routes.
+    let digits = segment.bytes().filter(u8::is_ascii_digit).count();
+    let letters = segment.bytes().filter(u8::is_ascii_alphabetic).count();
+    digits > letters && letters > 0
 }
 
 #[must_use]
@@ -476,12 +530,40 @@ mod tests {
             "http://127.0.0.1/api/v2/users",
             "http://127.0.0.1/rest/products/search",
             "http://127.0.0.1/files/report2024.pdf",
+            "http://127.0.0.1/oauth2/callback",
+            "http://127.0.0.1/blog/2026-12-12/hello",
+            "http://127.0.0.1/api/sha256/utf8/html5",
+            "http://127.0.0.1/auth/2fa/base64",
             "http://127.0.0.1/",
         ] {
             assert!(
                 collect_from_url_path(&url(input)).is_empty(),
                 "static route collected: {input}"
             );
+        }
+    }
+
+    #[test]
+    fn digit_dominant_slug_collected_letter_dominant_not() {
+        assert!(is_id_like_segment("5267-1234"));
+        assert!(is_id_like_segment("1234abc"));
+        assert!(!is_id_like_segment("oauth2"));
+        assert!(!is_id_like_segment("sha256"));
+        assert!(!is_id_like_segment("2026-12-12"));
+        assert!(!is_id_like_segment("order42"));
+        assert!(!is_id_like_segment("abc123def"));
+    }
+
+    #[test]
+    fn uncountable_resource_names_keep_their_s() {
+        for (input, name) in [
+            ("http://127.0.0.1/series/1", "series_id"),
+            ("http://127.0.0.1/news/1", "news_id"),
+            ("http://127.0.0.1/analysis/1", "analysis_id"),
+        ] {
+            let params = collect_from_url_path(&url(input));
+            assert_eq!(params.len(), 1, "got {params:?}");
+            assert_eq!(params[0].name, name);
         }
     }
 

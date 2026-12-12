@@ -304,3 +304,35 @@ async fn extra_wire_requests_counts_redirect_hop() {
     assert_eq!(received, 2);
     assert_eq!(client.take_extra_wire_requests(), 1);
 }
+
+/// Recon attribution regression: extra wire requests accumulated on a
+/// shared client before the scan phase (e.g. crawl retries) must not
+/// leak into the scan report's `request_count`.
+#[tokio::test]
+async fn scan_candidates_discards_pre_scan_extra_wire_requests() {
+    use wiremock::matchers::path;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/boom"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("sql error"))
+        .mount(&server)
+        .await;
+    let client = lab_client();
+    let cancel = CancellationToken::new();
+    // Simulate the crawl phase: one logical send, 3 retry extras.
+    let spec = RequestSpec::new(Method::GET, format!("{}/boom", server.uri()));
+    let resp = client.send_with_retry(spec, &cancel).await.expect("resp");
+    assert_eq!(resp.status(), 500);
+    let report = injekt::recon::discovery::scan_candidates(
+        Vec::new(),
+        injekt::engine::orchestrator::EngineConfig::default(),
+        client,
+        cancel,
+    )
+    .await;
+    assert_eq!(report.candidates_tested, 0);
+    assert_eq!(
+        report.request_count, 0,
+        "crawl-phase extras must not be attributed to the scan"
+    );
+}

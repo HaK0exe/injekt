@@ -20,6 +20,28 @@ pub fn filter_params(params: Vec<TargetParameter>, filter: &[String]) -> Vec<Tar
     if lowered.is_empty() {
         return params;
     }
+    // Ambiguous bare name: `-p user_id` matching several locations
+    // (e.g. `/users/1/users/2`, or a query param shadowing a path
+    // param) selects all of them. Warn so the operator can narrow
+    // with a full key (`user_id@path:1`) instead of silently testing
+    // more parameters than intended.
+    for f in &lowered {
+        if f.contains(':') || f.contains('@') {
+            continue;
+        }
+        let matches: Vec<String> = params
+            .iter()
+            .filter(|p| !p.name.starts_with("marker_") && p.name.to_ascii_lowercase() == *f)
+            .map(crate::target::parameters::TargetParameter::key)
+            .collect();
+        if matches.len() > 1 {
+            tracing::warn!(
+                filter = %f,
+                matches = ?matches,
+                "parameter filter name is ambiguous, all matches selected; use a full key to narrow"
+            );
+        }
+    }
     params
         .into_iter()
         .filter(|p| {
