@@ -24,6 +24,58 @@ pub struct BooleanResult {
 #[derive(Debug, Default)]
 pub struct BooleanDetector;
 
+/// The single baseline status when every sample agrees, else `None`
+/// (status oracle disabled). Empty samples disable it too.
+#[must_use]
+pub(crate) fn stable_baseline_status(status_codes: &[u16]) -> Option<u16> {
+    match status_codes.first() {
+        Some(first) if status_codes.iter().all(|c| c == first) => Some(*first),
+        _ => None,
+    }
+}
+
+/// Status-differential adjustment for boolean trials.
+///
+/// Some blind sinks encode the oracle in the HTTP status while the body
+/// barely changes (DVWA `sqli_blind` low: TRUE = 200 "User ID exists",
+/// FALSE = 404 "User ID is MISSING", bodies ~97% Jaccard-similar).
+/// Body similarity alone can never confirm those: the FALSE similarity
+/// stays above every threshold. When exactly one branch keeps the
+/// (stable) baseline status and the other answers a different status,
+/// that is the oracle signal, so the differing branch's similarity is
+/// capped at 0. Bounds against false positives:
+/// - baseline status must be stable across samples (caller passes
+///   `None` otherwise) and non-zero;
+/// - filter/validation/rate/auth statuses (400/401/403/406/408/422/425/429)
+///   and server errors (5xx) never count as the differing status: a WAF,
+///   validator or flaky origin discriminating on payload shape is not a
+///   SQL oracle (406 is this codebase's other WAF deny code);
+/// - the baseline-like branch must still resemble the baseline body
+///   (the caller's confirmation rule requires similarity > 0.6), and
+///   the control pair must reproduce the same status pattern.
+#[must_use]
+pub(crate) fn apply_status_differential(
+    baseline_status: Option<u16>,
+    true_status: u16,
+    false_status: u16,
+    j_true: f64,
+    j_false: f64,
+) -> (f64, f64) {
+    let Some(base) = baseline_status.filter(|b| *b != 0) else {
+        return (j_true, j_false);
+    };
+    let counts = |status: u16| {
+        status != base
+            && (200..500).contains(&status)
+            && !matches!(status, 400 | 401 | 403 | 406 | 408 | 422 | 425 | 429)
+    };
+    match (true_status == base, false_status == base) {
+        (true, false) if counts(false_status) => (j_true, 0.0),
+        (false, true) if counts(true_status) => (0.0, j_false),
+        _ => (j_true, j_false),
+    }
+}
+
 /// Minimum absolute TRUE-vs-FALSE Jaccard gap to treat the pair as differential.
 const JACCARD_DIFF_THRESHOLD: f64 = 0.15;
 /// `diff_against_baseline` confidence at or below this counts as "similar to baseline".
@@ -358,5 +410,50 @@ mod tests {
         assert_eq!(a.confidence, b.confidence);
         assert_eq!(a.true_similarity, b.true_similarity);
         assert_eq!(a.false_similarity, b.false_similarity);
+    }
+
+    #[test]
+    fn status_differential_caps_differing_branch() {
+        // DVWA blind shape: bodies near-identical, status carries oracle.
+        let (t, f) = apply_status_differential(Some(200), 200, 404, 1.0, 0.97);
+        assert_eq!((t, f), (1.0, 0.0));
+        // Inverted direction.
+        let (t, f) = apply_status_differential(Some(404), 200, 404, 0.97, 1.0);
+        assert_eq!((t, f), (0.0, 1.0));
+        // Filter/validation/auth/rate and server-error statuses never
+        // count as the differing branch (406 = WAF deny in this codebase).
+        for blocked in [400, 401, 403, 406, 408, 422, 425, 429, 500, 502, 503] {
+            let (t, f) = apply_status_differential(Some(200), 200, blocked, 1.0, 0.97);
+            assert_eq!((t, f), (1.0, 0.97), "status {blocked}");
+        }
+        // Unstable/unknown baseline, both branches moved, transport error.
+        assert_eq!(
+            apply_status_differential(None, 200, 404, 1.0, 0.97),
+            (1.0, 0.97)
+        );
+        assert_eq!(
+            apply_status_differential(Some(200), 404, 500, 0.9, 0.9),
+            (0.9, 0.9)
+        );
+        assert_eq!(
+            apply_status_differential(Some(200), 200, 0, 1.0, 0.0),
+            (1.0, 0.0)
+        );
+        assert_eq!(
+            apply_status_differential(Some(200), 200, 200, 1.0, 0.97),
+            (1.0, 0.97)
+        );
+        // A 2xx/3xx/404 differing status still counts.
+        for oracle in [201, 204, 302, 404, 410] {
+            let (t, f) = apply_status_differential(Some(200), 200, oracle, 1.0, 0.97);
+            assert_eq!((t, f), (1.0, 0.0), "status {oracle}");
+        }
+    }
+
+    #[test]
+    fn stable_baseline_status_requires_agreement() {
+        assert_eq!(stable_baseline_status(&[200, 200, 200]), Some(200));
+        assert_eq!(stable_baseline_status(&[200, 404, 200]), None);
+        assert_eq!(stable_baseline_status(&[]), None);
     }
 }

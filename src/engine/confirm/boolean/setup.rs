@@ -73,7 +73,11 @@ pub(super) fn build_second_pass_setup(
     } else {
         let mut payloads = crate::techniques::boolean::payloads::boolean_payloads_for(label);
         order_boolean_by_context(&mut payloads, context);
-        let take = payload_budget(level, 2, payloads.len()).clamp(1, 3);
+        // Same L1 budget as the first pass (polyglot, OR, AND): with
+        // the historical take=2 the AND pair that carries the DVWA
+        // blind differential was never re-probed and the finding was
+        // dropped as unconfirmed.
+        let take = payload_budget(level, 3, payloads.len()).clamp(1, 3);
         payloads
             .iter()
             .take(take)

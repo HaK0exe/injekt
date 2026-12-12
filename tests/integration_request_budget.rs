@@ -87,12 +87,14 @@ async fn request_budget_small_stops_cleanly_with_zero_findings() {
     );
     // Cooperative stop: the running technique finishes before the break, so
     // allow one in-flight technique of overshoot (threads = 1: a single
-    // technique envelope; calibrated 15 -> 18 on the static mock, so +8
-    // keeps 5 req of margin while staying strictly below the 34 req an
-    // uncapped run costs — the bound is meaningful, not vacuous).
+    // technique envelope; the boolean envelope is 3 pairs x 3 trials x 2
+    // branches = 18 req since the AND pair entered the L1 budget, calibrated
+    // 15 -> 24 on the static mock, so +14 keeps 5 req of margin while
+    // staying strictly below the 44 req an uncapped run costs — the bound
+    // is meaningful, not vacuous).
     let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
     assert!(
-        r_budget <= cap_u64.saturating_add(8),
+        r_budget <= cap_u64.saturating_add(14),
         "budgeted run must stay near the cap (got {r_budget}, cap {cap})"
     );
 }

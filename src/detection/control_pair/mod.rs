@@ -30,5 +30,5 @@ mod tests;
 
 pub use control::{
     ControlPair, ControlVerdict, control_verdict, control_verdict_with_match_ratio,
-    derive_control_pair,
+    control_verdict_with_status, derive_control_pair,
 };
