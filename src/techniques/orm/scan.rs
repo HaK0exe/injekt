@@ -172,7 +172,18 @@ impl Technique for OrmTechnique {
                     if is_ignored(status, ignore_codes) {
                         continue;
                     }
-                    let r = detector.evaluate_error(&body);
+                    let mut r = detector.evaluate_error(&body);
+                    if r.is_vulnerable {
+                        // Junk control: no SQL syntax, same tamper/opts
+                        // path. A healthy app leaking its ORM name in
+                        // validation errors answers both identically,
+                        // which must not become a finding.
+                        let control_probe =
+                            build_final_payload_with_rng("injektcontrol", trans, popts, &mut rng);
+                        let (control_raw, _cms, _cstatus) = ctx.fetch(&control_probe).await;
+                        let control_body = matcher.pre_process(&control_raw);
+                        r = detector.evaluate_error_with_control(&body, &control_body);
+                    }
                     if r.is_vulnerable {
                         if matcher.matches(&body, status) == Some(false) {
                             continue;

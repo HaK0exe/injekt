@@ -91,4 +91,51 @@ impl OrmDetector {
             matched_pattern: None,
         }
     }
+
+    /// Error-channel verdict gated on a junk control response.
+    ///
+    /// A healthy app that leaks its ORM name in validation errors (e.g.
+    /// Prisma rejecting a non-Int id) matches the vendor patterns for
+    /// *any* malformed value, SQL syntax or not. A junk control value
+    /// with no SQL syntax draws the identical error, so a pattern that
+    /// also fires on the control is not probe-specific and must not
+    /// become a finding.
+    #[must_use]
+    pub fn evaluate_error_with_control(&self, body: &str, control_body: &str) -> OrmResult {
+        let probe = self.evaluate_error(body);
+        if probe.is_vulnerable && self.evaluate_error(control_body).is_vulnerable {
+            return OrmResult {
+                is_vulnerable: false,
+                confidence: 0.0,
+                matched_pattern: None,
+            };
+        }
+        probe
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRISMA_VALIDATION: &str = r#"{"statusCode":400,"message":"Invalid `prisma.user.findUnique()` invocation: Argument `id`: Invalid value provided. Expected Int, provided String.","error":"Bad Request"}"#;
+
+    #[test]
+    fn vendor_validation_error_also_on_control_is_not_vuln() {
+        let d = OrmDetector::new();
+        // Regression: healthy Prisma app was reported at 0.8.
+        assert!(d.evaluate_error(PRISMA_VALIDATION).is_vulnerable);
+        let r = d.evaluate_error_with_control(PRISMA_VALIDATION, PRISMA_VALIDATION);
+        assert!(!r.is_vulnerable, "{r:?}");
+    }
+
+    #[test]
+    fn orm_sql_error_with_clean_control_stays_vuln() {
+        let d = OrmDetector::new();
+        let probe = "prisma error: raw query failed, sql syntax error near extractvalue";
+        let control = r#"{"data":{"id":1,"name":"alice"}}"#;
+        let r = d.evaluate_error_with_control(probe, control);
+        assert!(r.is_vulnerable, "{r:?}");
+        assert_eq!(r.confidence, 0.8);
+    }
 }

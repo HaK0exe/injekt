@@ -5,7 +5,7 @@ use crate::{
     session::state::{Finding, SessionState, TechniqueKind},
     target::raw_request::RawRequest,
     techniques::{
-        json::payloads::{JsonPayload, graphql_probes_for},
+        json::payloads::{JsonPayload, graphql_envelope, graphql_probes_for},
         payload_opts::PayloadOpts,
     },
 };
@@ -140,7 +140,17 @@ impl Technique for GraphqlTechnique {
                 send_graphql(client, state, cancel, target_str, raw, &error_payload).await;
             let body = matcher.pre_process(&raw_body);
             if !ignore_codes.contains(&status) {
-                let r = detector.evaluate_error(&body);
+                let mut r = detector.evaluate_error(&body);
+                if r.is_vulnerable {
+                    // Junk control: same envelope, benign value. A healthy
+                    // endpoint without `node` answers both with the same
+                    // validation error, which must not become a finding.
+                    let control = graphql_envelope("id", "1");
+                    let (control_raw, _cms, _cstatus) =
+                        send_graphql(client, state, cancel, target_str, raw, &control).await;
+                    let control_body = matcher.pre_process(&control_raw);
+                    r = detector.evaluate_error_with_control(&body, &control_body);
+                }
                 if r.is_vulnerable {
                     let finding = Finding::new(
                         ctx.target.as_str(),

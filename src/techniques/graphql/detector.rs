@@ -86,4 +86,52 @@ impl GraphqlDetector {
             matched_pattern: None,
         }
     }
+
+    /// Error-channel verdict gated on a benign control response.
+    ///
+    /// A healthy endpoint without a `node` field answers the probe with a
+    /// standard validation error (`Cannot query field "node" ...`,
+    /// `GRAPHQL_VALIDATION_FAILED`), which matches the generic patterns
+    /// above. The same control envelope with a benign value draws the
+    /// identical error, so a pattern that also fires on the control is
+    /// not probe-specific and must not become a finding.
+    #[must_use]
+    pub fn evaluate_error_with_control(&self, body: &str, control_body: &str) -> GraphqlResult {
+        let probe = self.evaluate_error(body);
+        if probe.is_vulnerable && self.evaluate_error(control_body).is_vulnerable {
+            return GraphqlResult {
+                is_vulnerable: false,
+                confidence: 0.0,
+                matched_pattern: None,
+            };
+        }
+        probe
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALIDATION_ERROR: &str = r#"{"errors":[{"message":"Cannot query field \"node\" on type \"Query\".","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}"#;
+
+    #[test]
+    fn validation_error_also_on_control_is_not_vuln() {
+        let d = GraphqlDetector::new();
+        // Regression: healthy endpoint without `node` was reported at 0.8.
+        assert!(d.evaluate_error(VALIDATION_ERROR).is_vulnerable);
+        let r = d.evaluate_error_with_control(VALIDATION_ERROR, VALIDATION_ERROR);
+        assert!(!r.is_vulnerable, "{r:?}");
+    }
+
+    #[test]
+    fn sql_error_with_clean_control_stays_vuln() {
+        let d = GraphqlDetector::new();
+        let probe =
+            r#"{"errors":[{"message":"You have an error in your SQL syntax; check the manual"}]}"#;
+        let control = r#"{"data":{"node":{"id":"1"}}}"#;
+        let r = d.evaluate_error_with_control(probe, control);
+        assert!(r.is_vulnerable, "{r:?}");
+        assert_eq!(r.confidence, 0.8);
+    }
 }
